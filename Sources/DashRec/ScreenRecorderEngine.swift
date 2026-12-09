@@ -5,6 +5,7 @@ import CoreMedia
 import CoreVideo
 import Foundation
 @preconcurrency import ScreenCaptureKit
+import VideoToolbox
 
 enum RecordingState: Equatable {
     case idle
@@ -18,17 +19,226 @@ enum RecorderError: LocalizedError {
     case noDisplayFound
     case microphonePermissionDenied
     case screenPermissionRequired
+    case writerInitFailed(String)
 
     var errorDescription: String? {
         switch self {
         case .geometryDashNotFound:
-            return "未检测到正在运行的《几何冲刺》窗口。请先启动游戏，或切换到「全屏录制（自动去刘海）」。"
+            return "未检测到正在运行的《几何冲刺》窗口。请先启动游戏，或切换到「无刘海全屏」。"
         case .noDisplayFound:
             return "未找到可用的显示器。"
         case .microphonePermissionDenied:
             return "未获得麦克风权限。请在「系统设置 → 隐私与安全性 → 麦克风」中允许 DashRec，或取消勾选录制麦克风。"
         case .screenPermissionRequired:
             return "需要先在「系统设置 → 隐私与安全性 → 录屏与系统录音」中允许 DashRec。"
+        case .writerInitFailed(let reason):
+            return "硬件编码器初始化失败：\(reason)"
+        }
+    }
+}
+
+/// Real-time, zero-copy hardware writer fed directly by ScreenCaptureKit IOSurface NV12 buffers.
+/// All mutations happen strictly on `writerQueue` to guarantee thread-safety and zero stalling.
+final class HardwareMediaWriter: NSObject, SCStreamOutput, @unchecked Sendable {
+    let outputURL: URL
+    let writerQueue = DispatchQueue(label: "com.nerovix.dashrec.writer", qos: .userInteractive)
+
+    private let assetWriter: AVAssetWriter
+    private let videoInput: AVAssetWriterInput
+    private let audioInput: AVAssetWriterInput
+    private let micInput: AVAssetWriterInput?
+
+    private var sessionStarted = false
+    private var isFinishing = false
+    private var startPTS: CMTime = .invalid
+    private var lastVideoPTS: CMTime = .invalid
+    private var writtenVideoFrames: Int = 0
+    private var droppedVideoFrames: Int = 0
+
+    struct Stats: Sendable {
+        let duration: TimeInterval
+        let writtenFrames: Int
+        let droppedFrames: Int
+    }
+
+    init(
+        outputURL: URL,
+        width: Int,
+        height: Int,
+        fps: Int,
+        codec: CodecPreset,
+        bitrate: Int,
+        colorProfile: ColorProfilePreset,
+        recordMic: Bool
+    ) throws {
+        self.outputURL = outputURL
+        let writer = try AVAssetWriter(outputURL: outputURL, fileType: .mp4)
+        writer.shouldOptimizeForNetworkUse = false
+
+        var compressionProps: [String: Any] = [
+            AVVideoAverageBitRateKey: bitrate,
+            AVVideoExpectedSourceFrameRateKey: fps,
+            AVVideoMaxKeyFrameIntervalKey: fps * 2,
+            // Disable B-frame reordering to eliminate encoder GOP stalls & frame jumps
+            AVVideoAllowFrameReorderingKey: false,
+            kVTCompressionPropertyKey_RealTime as String: true,
+        ]
+        if codec == .h264 {
+            compressionProps[AVVideoProfileLevelKey] = AVVideoProfileLevelH264HighAutoLevel
+        }
+
+        let videoSettings: [String: Any] = [
+            AVVideoCodecKey: codec.avCodecType,
+            AVVideoWidthKey: width,
+            AVVideoHeightKey: height,
+            AVVideoColorPropertiesKey: colorProfile.avColorProperties,
+            AVVideoCompressionPropertiesKey: compressionProps,
+        ]
+
+        let vInput = AVAssetWriterInput(mediaType: .video, outputSettings: videoSettings)
+        vInput.expectsMediaDataInRealTime = true
+
+        let audioSettings: [String: Any] = [
+            AVFormatIDKey: kAudioFormatMPEG4AAC,
+            AVSampleRateKey: 48_000,
+            AVNumberOfChannelsKey: 2,
+            AVEncoderBitRateKey: 256_000,
+        ]
+        let aInput = AVAssetWriterInput(mediaType: .audio, outputSettings: audioSettings)
+        aInput.expectsMediaDataInRealTime = true
+
+        var mInput: AVAssetWriterInput?
+        if recordMic {
+            let micSettings: [String: Any] = [
+                AVFormatIDKey: kAudioFormatMPEG4AAC,
+                AVSampleRateKey: 48_000,
+                AVNumberOfChannelsKey: 2,
+                AVEncoderBitRateKey: 192_000,
+            ]
+            let mi = AVAssetWriterInput(mediaType: .audio, outputSettings: micSettings)
+            mi.expectsMediaDataInRealTime = true
+            mInput = mi
+        }
+
+        guard writer.canAdd(vInput), writer.canAdd(aInput) else {
+            throw RecorderError.writerInitFailed("AVAssetWriter 无法添加音视频轨道")
+        }
+        writer.add(vInput)
+        writer.add(aInput)
+        if let mi = mInput, writer.canAdd(mi) {
+            writer.add(mi)
+        }
+
+        guard writer.startWriting() else {
+            throw RecorderError.writerInitFailed(writer.error?.localizedDescription ?? "startWriting 失败")
+        }
+
+        self.assetWriter = writer
+        self.videoInput = vInput
+        self.audioInput = aInput
+        self.micInput = mInput
+        super.init()
+    }
+
+    func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
+        guard !isFinishing, CMSampleBufferDataIsReady(sampleBuffer) else { return }
+
+        switch type {
+        case .screen:
+            handleVideoSample(sampleBuffer)
+        case .audio:
+            handleAudioSample(sampleBuffer, input: audioInput)
+        case .microphone:
+            if let micInput {
+                handleAudioSample(sampleBuffer, input: micInput)
+            }
+        @unknown default:
+            break
+        }
+    }
+
+    private func handleVideoSample(_ sampleBuffer: CMSampleBuffer) {
+        // Ignore ScreenCaptureKit idle / blank / suspended status frames
+        if let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
+           let statusRaw = attachments.first?[.status] as? Int,
+           let status = SCFrameStatus(rawValue: statusRaw),
+           status != .complete {
+            return
+        }
+        guard CMSampleBufferGetImageBuffer(sampleBuffer) != nil else { return }
+
+        let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+        guard pts.isValid && !pts.isIndefinite else { return }
+
+        if !sessionStarted {
+            assetWriter.startSession(atSourceTime: pts)
+            sessionStarted = true
+            startPTS = pts
+        }
+
+        // Enforce strictly increasing timestamps
+        if lastVideoPTS.isValid && pts <= lastVideoPTS {
+            return
+        }
+
+        if videoInput.isReadyForMoreMediaData {
+            if videoInput.append(sampleBuffer) {
+                lastVideoPTS = pts
+                writtenVideoFrames += 1
+            } else {
+                droppedVideoFrames += 1
+            }
+        } else {
+            droppedVideoFrames += 1
+        }
+    }
+
+    private func handleAudioSample(_ sampleBuffer: CMSampleBuffer, input: AVAssetWriterInput) {
+        guard sessionStarted else { return }
+        let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+        guard pts.isValid && !pts.isIndefinite, pts >= startPTS else { return }
+        if input.isReadyForMoreMediaData {
+            _ = input.append(sampleBuffer)
+        }
+    }
+
+    func currentStats() -> Stats {
+        writerQueue.sync {
+            let dur: TimeInterval
+            if sessionStarted && startPTS.isValid && lastVideoPTS.isValid {
+                dur = max(0, CMTimeGetSeconds(lastVideoPTS - startPTS))
+            } else {
+                dur = 0
+            }
+            return Stats(
+                duration: dur.isFinite ? dur : 0,
+                writtenFrames: writtenVideoFrames,
+                droppedFrames: droppedVideoFrames
+            )
+        }
+    }
+
+    func finish() async -> URL? {
+        await withCheckedContinuation { continuation in
+            writerQueue.async {
+                self.isFinishing = true
+                guard self.sessionStarted else {
+                    self.assetWriter.cancelWriting()
+                    try? FileManager.default.removeItem(at: self.outputURL)
+                    continuation.resume(returning: nil)
+                    return
+                }
+                self.videoInput.markAsFinished()
+                self.audioInput.markAsFinished()
+                self.micInput?.markAsFinished()
+                self.assetWriter.finishWriting {
+                    if self.assetWriter.status == .completed {
+                        continuation.resume(returning: self.outputURL)
+                    } else {
+                        continuation.resume(returning: nil)
+                    }
+                }
+            }
         }
     }
 }
@@ -38,16 +248,15 @@ final class ScreenRecorderEngine: NSObject, ObservableObject {
     @Published private(set) var state: RecordingState = .idle
     @Published private(set) var recordedDuration: TimeInterval = 0
     @Published private(set) var recordedFileSize: Int64 = 0
+    @Published private(set) var droppedFrames: Int = 0
     @Published private(set) var activeResolutionText: String = ""
     @Published private(set) var lastSavedURL: URL?
     @Published var errorMessage: String?
     @Published var needsScreenPermission: Bool = false
 
     private var stream: SCStream?
-    private var recordingOutput: SCRecordingOutput?
-    private var currentOutputURL: URL?
+    private var mediaWriter: HardwareMediaWriter?
     private var statsTimer: Timer?
-    private var stopContinuation: CheckedContinuation<Void, Never>?
 
     var isRecording: Bool { state == .recording }
     var isBusy: Bool { state == .starting || state == .stopping }
@@ -102,13 +311,15 @@ final class ScreenRecorderEngine: NSObject, ObservableObject {
             streamConfig.preservesAspectRatio = true
             streamConfig.showsCursor = settings.showCursor
             streamConfig.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(settings.frameRate.rawValue))
-            streamConfig.queueDepth = 5
-            // Hardware native NV12 avoids BGRA->YUV conversion overhead on Apple Silicon
+            // Maximum IOSurface queue depth (8) prevents frame starvation during heavy GD shader spikes
+            streamConfig.queueDepth = 8
+            // Explicit color space + hardware NV12 ensures 100% accurate colors with zero CPU conversion
             streamConfig.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+            streamConfig.colorSpaceName = settings.colorProfile.scColorSpaceName
             streamConfig.colorMatrix = kCVImageBufferYCbCrMatrix_ITU_R_709_2
             streamConfig.capturesAudio = true
             streamConfig.excludesCurrentProcessAudio = true
-            streamConfig.sampleRate = 48000
+            streamConfig.sampleRate = 48_000
             streamConfig.channelCount = 2
             streamConfig.captureMicrophone = settings.recordMicrophone
 
@@ -116,25 +327,31 @@ final class ScreenRecorderEngine: NSObject, ObservableObject {
             try FileManager.default.createDirectory(at: saveDir, withIntermediateDirectories: true)
             let outputURL = makeOutputURL(in: saveDir, mode: settings.captureMode)
 
-            let recConfig = SCRecordingOutputConfiguration()
-            recConfig.outputURL = outputURL
-            recConfig.outputFileType = recConfig.availableOutputFileTypes.contains(.mp4) ? .mp4 : .mov
-            if recConfig.availableVideoCodecTypes.contains(settings.codec.avCodecType) {
-                recConfig.videoCodecType = settings.codec.avCodecType
-            } else {
-                recConfig.videoCodecType = .h264
+            let bitrate = settings.resolution.targetBitrate(codec: settings.codec, fps: settings.frameRate.rawValue)
+            let writer = try HardwareMediaWriter(
+                outputURL: outputURL,
+                width: outWidth,
+                height: outHeight,
+                fps: settings.frameRate.rawValue,
+                codec: settings.codec,
+                bitrate: bitrate,
+                colorProfile: settings.colorProfile,
+                recordMic: settings.recordMicrophone
+            )
+
+            let newStream = SCStream(filter: filter, configuration: streamConfig, delegate: self)
+            try newStream.addStreamOutput(writer, type: .screen, sampleHandlerQueue: writer.writerQueue)
+            try newStream.addStreamOutput(writer, type: .audio, sampleHandlerQueue: writer.writerQueue)
+            if settings.recordMicrophone {
+                try newStream.addStreamOutput(writer, type: .microphone, sampleHandlerQueue: writer.writerQueue)
             }
 
-            let recOutput = SCRecordingOutput(configuration: recConfig, delegate: self)
-            let newStream = SCStream(filter: filter, configuration: streamConfig, delegate: self)
-            try newStream.addRecordingOutput(recOutput)
-
             self.stream = newStream
-            self.recordingOutput = recOutput
-            self.currentOutputURL = outputURL
+            self.mediaWriter = writer
             self.activeResolutionText = "\(outWidth)×\(outHeight) @ \(settings.frameRate.rawValue)fps"
             self.recordedDuration = 0
             self.recordedFileSize = 0
+            self.droppedFrames = 0
 
             try await newStream.startCapture()
 
@@ -149,26 +366,9 @@ final class ScreenRecorderEngine: NSObject, ObservableObject {
     }
 
     func stopRecording() async {
-        guard state == .recording, let activeStream = stream else { return }
+        guard state == .recording, let activeStream = stream, let writer = mediaWriter else { return }
         state = .stopping
         stopStatsTimer()
-
-        let finishedURL = currentOutputURL
-
-        if let recOutput = recordingOutput {
-            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-                self.stopContinuation = continuation
-                Task { @MainActor [weak self] in
-                    try? await Task.sleep(for: .seconds(5))
-                    self?.resumeStopContinuationIfNeeded()
-                }
-                do {
-                    try activeStream.removeRecordingOutput(recOutput)
-                } catch {
-                    self.resumeStopContinuationIfNeeded()
-                }
-            }
-        }
 
         do {
             try await activeStream.stopCapture()
@@ -176,9 +376,13 @@ final class ScreenRecorderEngine: NSObject, ObservableObject {
             // Stream may already be stopped if target window closed.
         }
 
+        let savedURL = await writer.finish()
+        let finalStats = writer.currentStats()
+        self.droppedFrames = finalStats.droppedFrames
+
         cleanupStreamState()
         state = .idle
-        if let url = finishedURL, FileManager.default.fileExists(atPath: url.path) {
+        if let url = savedURL {
             lastSavedURL = url
         }
         NSSound(named: "Pop")?.play()
@@ -219,7 +423,6 @@ final class ScreenRecorderEngine: NSObject, ObservableObject {
 
             let (scale, notchTopInset) = screenMetrics(for: display.displayID)
 
-            // Convert global top-left Quartz window frame into display-local points
             var localRect = CGRect(
                 x: gdWindow.frame.origin.x - display.frame.origin.x,
                 y: gdWindow.frame.origin.y - display.frame.origin.y,
@@ -227,7 +430,6 @@ final class ScreenRecorderEngine: NSObject, ObservableObject {
                 height: gdWindow.frame.height
             )
 
-            // If fullscreen window frame includes the top notch black bar, crop it out cleanly
             let isFullWidth = abs(localRect.width - display.frame.width) <= 4
             if notchTopInset > 0 && isFullWidth && localRect.origin.y < notchTopInset {
                 let delta = notchTopInset - localRect.origin.y
@@ -274,9 +476,12 @@ final class ScreenRecorderEngine: NSObject, ObservableObject {
         if let screen = NSScreen.screens.first(where: {
             ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID) == displayID
         }) {
-            return (screen.backingScaleFactor, screen.safeAreaInsets.top)
+            let safeTop = screen.safeAreaInsets.top
+            let topBar = safeTop > 0 ? max(safeTop, screen.frame.maxY - screen.visibleFrame.maxY) : 0
+            return (screen.backingScaleFactor, topBar)
         }
-        return (NSScreen.main?.backingScaleFactor ?? 2.0, NSScreen.main?.safeAreaInsets.top ?? 0)
+        let fallbackTop = NSScreen.main?.safeAreaInsets.top ?? 0
+        return (NSScreen.main?.backingScaleFactor ?? 2.0, fallbackTop)
     }
 
     private func computeOutputSize(
@@ -293,7 +498,6 @@ final class ScreenRecorderEngine: NSObject, ObservableObject {
             width *= ratio
         }
 
-        // H.264 / HEVC 4:2:0 requires even pixel dimensions
         let evenW = max(2, Int(width.rounded()) & ~1)
         let evenH = max(2, Int(height.rounded()) & ~1)
         return (evenW, evenH)
@@ -324,12 +528,14 @@ final class ScreenRecorderEngine: NSObject, ObservableObject {
         stopStatsTimer()
         statsTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
-                guard let self, let rec = self.recordingOutput else { return }
-                let seconds = CMTimeGetSeconds(rec.recordedDuration)
-                if seconds.isFinite && seconds >= 0 {
-                    self.recordedDuration = seconds
+                guard let self, let writer = self.mediaWriter else { return }
+                let stats = writer.currentStats()
+                self.recordedDuration = stats.duration
+                self.droppedFrames = stats.droppedFrames
+                if let attrs = try? FileManager.default.attributesOfItem(atPath: writer.outputURL.path),
+                   let size = attrs[.size] as? NSNumber {
+                    self.recordedFileSize = size.int64Value
                 }
-                self.recordedFileSize = Int64(rec.recordedFileSize)
             }
         }
     }
@@ -342,16 +548,8 @@ final class ScreenRecorderEngine: NSObject, ObservableObject {
     private func cleanupStreamState() {
         stopStatsTimer()
         stream = nil
-        recordingOutput = nil
-        currentOutputURL = nil
+        mediaWriter = nil
         activeResolutionText = ""
-    }
-
-    private func resumeStopContinuationIfNeeded() {
-        if let cont = stopContinuation {
-            stopContinuation = nil
-            cont.resume()
-        }
     }
 }
 
@@ -359,38 +557,15 @@ extension ScreenRecorderEngine: SCStreamDelegate {
     nonisolated func stream(_ stream: SCStream, didStopWithError error: any Error) {
         Task { @MainActor [weak self] in
             guard let self else { return }
-            self.resumeStopContinuationIfNeeded()
             if self.state == .recording || self.state == .starting {
+                if let writer = self.mediaWriter {
+                    let saved = await writer.finish()
+                    if let saved { self.lastSavedURL = saved }
+                }
                 self.cleanupStreamState()
                 self.state = .idle
                 self.errorMessage = "录屏已停止：\(error.localizedDescription)"
             }
-        }
-    }
-}
-
-extension ScreenRecorderEngine: SCRecordingOutputDelegate {
-    nonisolated func recordingOutputDidStartRecording(_ recordingOutput: SCRecordingOutput) {
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            self.state = .recording
-        }
-    }
-
-    nonisolated func recordingOutput(_ recordingOutput: SCRecordingOutput, didFailWithError error: any Error) {
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            self.resumeStopContinuationIfNeeded()
-            self.cleanupStreamState()
-            self.state = .idle
-            self.errorMessage = "录制写入失败：\(error.localizedDescription)"
-        }
-    }
-
-    nonisolated func recordingOutputDidFinishRecording(_ recordingOutput: SCRecordingOutput) {
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            self.resumeStopContinuationIfNeeded()
         }
     }
 }

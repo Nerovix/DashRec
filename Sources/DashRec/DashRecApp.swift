@@ -82,12 +82,18 @@ struct MainRecorderView: View {
                     }
 
                     if engine.isRecording {
-                        Text("\(formatDuration(engine.recordedDuration)) · \(formatBytes(engine.recordedFileSize))")
-                            .font(.subheadline)
-                            .monospacedDigit()
-                            .foregroundStyle(.secondary)
+                        HStack(spacing: 6) {
+                            Text("\(formatDuration(engine.recordedDuration)) · \(formatBytes(engine.recordedFileSize))")
+                            if engine.droppedFrames > 0 {
+                                Text("丢帧 \(engine.droppedFrames)")
+                                    .foregroundStyle(.orange)
+                            }
+                        }
+                        .font(.subheadline)
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
                     } else {
-                        Text("ScreenCaptureKit 零拷贝硬件录屏")
+                        Text("VideoToolbox 硬件实时直出 · 零 B 帧卡顿")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -194,6 +200,18 @@ struct MainRecorderView: View {
                     Picker("", selection: $settings.codec) {
                         ForEach(CodecPreset.allCases) { codec in
                             Text(codec.displayName).tag(codec)
+                        }
+                    }
+                    .labelsHidden()
+                }
+
+                HStack {
+                    Text("色彩")
+                        .font(.subheadline)
+                        .frame(width: 48, alignment: .leading)
+                    Picker("", selection: $settings.colorProfile) {
+                        ForEach(ColorProfilePreset.allCases) { profile in
+                            Text(profile.displayName).tag(profile)
                         }
                     }
                     .labelsHidden()
