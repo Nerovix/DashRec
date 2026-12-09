@@ -59,10 +59,14 @@ final class HardwareMediaWriter: NSObject, SCStreamOutput, @unchecked Sendable {
     private let audioInput: AVAssetWriterInput
     private let micInput: AVAssetWriterInput?
 
-    private struct PendingBuffers {
-        var audio: [CMSampleBuffer] = []
-        var mic: [CMSampleBuffer] = []
-        var latestVideo: CMSampleBuffer?
+    private struct UncheckedSampleBuffer: @unchecked Sendable {
+        let buffer: CMSampleBuffer
+    }
+
+    private struct PendingBuffers: @unchecked Sendable {
+        var audio: [UncheckedSampleBuffer] = []
+        var mic: [UncheckedSampleBuffer] = []
+        var latestVideo: UncheckedSampleBuffer?
         var drainScheduled = false
         var finishing = false
         var droppedVideo = 0
@@ -176,12 +180,13 @@ final class HardwareMediaWriter: NSObject, SCStreamOutput, @unchecked Sendable {
             }
             guard CMSampleBufferGetImageBuffer(sampleBuffer) != nil else { return }
 
+            let wrapped = UncheckedSampleBuffer(buffer: sampleBuffer)
             let shouldSchedule = pending.withLock { state -> Bool in
                 guard !state.finishing else { return false }
                 if state.latestVideo != nil {
                     state.droppedVideo += 1
                 }
-                state.latestVideo = sampleBuffer
+                state.latestVideo = wrapped
                 if !state.drainScheduled {
                     state.drainScheduled = true
                     return true
@@ -193,9 +198,10 @@ final class HardwareMediaWriter: NSObject, SCStreamOutput, @unchecked Sendable {
             }
 
         case .audio:
+            let wrapped = UncheckedSampleBuffer(buffer: sampleBuffer)
             let shouldSchedule = pending.withLock { state -> Bool in
                 guard !state.finishing else { return false }
-                state.audio.append(sampleBuffer)
+                state.audio.append(wrapped)
                 // Keep buffer bounded (~4s) in case video hasn't produced first frame yet
                 if state.audio.count > 200 {
                     state.audio.removeFirst(state.audio.count - 200)
@@ -212,9 +218,10 @@ final class HardwareMediaWriter: NSObject, SCStreamOutput, @unchecked Sendable {
 
         case .microphone:
             guard micInput != nil else { return }
+            let wrapped = UncheckedSampleBuffer(buffer: sampleBuffer)
             let shouldSchedule = pending.withLock { state -> Bool in
                 guard !state.finishing else { return false }
-                state.mic.append(sampleBuffer)
+                state.mic.append(wrapped)
                 if state.mic.count > 200 {
                     state.mic.removeFirst(state.mic.count - 200)
                 }
@@ -235,7 +242,7 @@ final class HardwareMediaWriter: NSObject, SCStreamOutput, @unchecked Sendable {
 
     private func drainPending() {
         while true {
-            let (audioBatch, micBatch, videoFrame, isFinishing) = pending.withLock { state -> ([CMSampleBuffer], [CMSampleBuffer], CMSampleBuffer?, Bool) in
+            let (audioBatch, micBatch, videoFrame, isFinishing) = pending.withLock { state -> ([UncheckedSampleBuffer], [UncheckedSampleBuffer], UncheckedSampleBuffer?, Bool) in
                 let a = state.audio
                 let m = state.mic
                 let v = state.latestVideo
@@ -252,7 +259,7 @@ final class HardwareMediaWriter: NSObject, SCStreamOutput, @unchecked Sendable {
             if audioBatch.isEmpty && micBatch.isEmpty && videoFrame == nil { return }
 
             // Start session on the first valid video frame
-            if !sessionStarted, let vf = videoFrame {
+            if !sessionStarted, let vf = videoFrame?.buffer {
                 let pts = CMSampleBufferGetPresentationTimeStamp(vf)
                 if pts.isValid && !pts.isIndefinite {
                     assetWriter.startSession(atSourceTime: pts)
@@ -263,14 +270,16 @@ final class HardwareMediaWriter: NSObject, SCStreamOutput, @unchecked Sendable {
 
             // 1. STRICT PRIORITY: Always write ALL pending audio first so sound NEVER stutters
             if sessionStarted {
-                for sb in audioBatch {
+                for item in audioBatch {
+                    let sb = item.buffer
                     let pts = CMSampleBufferGetPresentationTimeStamp(sb)
                     if pts.isValid && !pts.isIndefinite && pts >= startPTS && audioInput.isReadyForMoreMediaData {
                         _ = audioInput.append(sb)
                     }
                 }
                 if let micInput {
-                    for sb in micBatch {
+                    for item in micBatch {
+                        let sb = item.buffer
                         let pts = CMSampleBufferGetPresentationTimeStamp(sb)
                         if pts.isValid && !pts.isIndefinite && pts >= startPTS && micInput.isReadyForMoreMediaData {
                             _ = micInput.append(sb)
@@ -280,7 +289,7 @@ final class HardwareMediaWriter: NSObject, SCStreamOutput, @unchecked Sendable {
             }
 
             // 2. Append latest video frame
-            if sessionStarted, let vf = videoFrame {
+            if sessionStarted, let vf = videoFrame?.buffer {
                 let pts = CMSampleBufferGetPresentationTimeStamp(vf)
                 if pts.isValid && !pts.isIndefinite && (!lastVideoPTS.isValid || pts > lastVideoPTS) {
                     if videoInput.isReadyForMoreMediaData {
@@ -322,7 +331,7 @@ final class HardwareMediaWriter: NSObject, SCStreamOutput, @unchecked Sendable {
             }
             writerQueue.async {
                 // Flush any remaining audio packets before closing
-                let (remAudio, remMic) = self.pending.withLock { state -> ([CMSampleBuffer], [CMSampleBuffer]) in
+                let (remAudio, remMic) = self.pending.withLock { state -> ([UncheckedSampleBuffer], [UncheckedSampleBuffer]) in
                     let a = state.audio
                     let m = state.mic
                     state.audio.removeAll()
@@ -331,14 +340,16 @@ final class HardwareMediaWriter: NSObject, SCStreamOutput, @unchecked Sendable {
                     return (a, m)
                 }
                 if self.sessionStarted {
-                    for sb in remAudio {
+                    for item in remAudio {
+                        let sb = item.buffer
                         let pts = CMSampleBufferGetPresentationTimeStamp(sb)
                         if pts.isValid && !pts.isIndefinite && pts >= self.startPTS && self.audioInput.isReadyForMoreMediaData {
                             _ = self.audioInput.append(sb)
                         }
                     }
                     if let micInput = self.micInput {
-                        for sb in remMic {
+                        for item in remMic {
+                            let sb = item.buffer
                             let pts = CMSampleBufferGetPresentationTimeStamp(sb)
                             if pts.isValid && !pts.isIndefinite && pts >= self.startPTS && micInput.isReadyForMoreMediaData {
                                 _ = micInput.append(sb)
