@@ -1,5 +1,6 @@
 import AVFoundation
 import CoreGraphics
+import CoreMedia
 import Foundation
 import SwiftUI
 
@@ -69,6 +70,16 @@ enum FrameRatePreset: Int, CaseIterable, Identifiable {
     var id: Int { rawValue }
 
     var displayName: String { "\(rawValue) FPS" }
+
+    /// Slightly tighter minimumFrameInterval prevents ProMotion 120Hz VSync jitter
+    /// from rejecting valid frames and causing 16.7ms -> 25.0ms (40fps) judder.
+    var captureMinimumFrameInterval: CMTime {
+        switch self {
+        case .fps120: return CMTime(value: 1, timescale: 130) // 7.69ms < 8.33ms
+        case .fps60:  return CMTime(value: 1, timescale: 64)  // 15.63ms < 16.67ms
+        case .fps30:  return CMTime(value: 1, timescale: 32)  // 31.25ms < 33.33ms
+        }
+    }
 }
 
 enum CodecPreset: String, CaseIterable, Identifiable {
@@ -93,37 +104,37 @@ enum CodecPreset: String, CaseIterable, Identifiable {
 }
 
 enum ColorProfilePreset: String, CaseIterable, Identifiable {
+    case srgb709 = "srgb709"
     case displayP3 = "displayP3"
-    case rec709 = "rec709"
 
     var id: String { rawValue }
 
     var displayName: String {
         switch self {
-        case .displayP3: return "Display P3（还原 Mac 屏幕色）"
-        case .rec709: return "Rec.709（B站/通用标准色）"
+        case .srgb709: return "标准 sRGB / Rec.709（推荐）"
+        case .displayP3: return "Display P3 广色域 (sRGB Gamma)"
         }
     }
 
     var scColorSpaceName: CFString {
         switch self {
+        case .srgb709: return CGColorSpace.sRGB
         case .displayP3: return CGColorSpace.displayP3
-        case .rec709: return CGColorSpace.itur_709
         }
     }
 
     var avColorProperties: [String: Any] {
         switch self {
-        case .displayP3:
-            return [
-                AVVideoColorPrimariesKey: AVVideoColorPrimaries_P3_D65,
-                AVVideoTransferFunctionKey: AVVideoTransferFunction_ITU_R_709_2,
-                AVVideoYCbCrMatrixKey: AVVideoYCbCrMatrix_ITU_R_709_2,
-            ]
-        case .rec709:
+        case .srgb709:
             return [
                 AVVideoColorPrimariesKey: AVVideoColorPrimaries_ITU_R_709_2,
                 AVVideoTransferFunctionKey: AVVideoTransferFunction_ITU_R_709_2,
+                AVVideoYCbCrMatrixKey: AVVideoYCbCrMatrix_ITU_R_709_2,
+            ]
+        case .displayP3:
+            return [
+                AVVideoColorPrimariesKey: AVVideoColorPrimaries_P3_D65,
+                AVVideoTransferFunctionKey: AVVideoTransferFunction_IEC_sRGB,
                 AVVideoYCbCrMatrixKey: AVVideoYCbCrMatrix_ITU_R_709_2,
             ]
         }
@@ -179,9 +190,9 @@ final class RecorderSettings: ObservableObject {
     init() {
         self.captureMode = CaptureMode(rawValue: defaults.string(forKey: "captureMode") ?? "") ?? .geometryDash
         self.resolution = ResolutionPreset(rawValue: defaults.string(forKey: "resolution") ?? "") ?? .native3K
-        self.frameRate = FrameRatePreset(rawValue: defaults.integer(forKey: "frameRate")) ?? .fps60
+        self.frameRate = FrameRatePreset(rawValue: defaults.integer(forKey: "frameRate")) ?? .fps120
         self.codec = CodecPreset(rawValue: defaults.string(forKey: "codec") ?? "") ?? .hevc
-        self.colorProfile = ColorProfilePreset(rawValue: defaults.string(forKey: "colorProfile") ?? "") ?? .displayP3
+        self.colorProfile = ColorProfilePreset(rawValue: defaults.string(forKey: "colorProfile") ?? "") ?? .srgb709
         self.recordMicrophone = defaults.object(forKey: "recordMicrophone") as? Bool ?? false
         self.showCursor = defaults.object(forKey: "showCursor") as? Bool ?? false
         self.saveDirectoryPath = defaults.string(forKey: "saveDirectoryPath") ?? Self.defaultSaveDirectoryPath

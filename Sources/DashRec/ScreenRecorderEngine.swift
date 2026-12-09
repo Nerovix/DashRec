@@ -310,13 +310,12 @@ final class ScreenRecorderEngine: NSObject, ObservableObject {
             streamConfig.scalesToFit = true
             streamConfig.preservesAspectRatio = true
             streamConfig.showsCursor = settings.showCursor
-            streamConfig.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(settings.frameRate.rawValue))
+            streamConfig.minimumFrameInterval = settings.frameRate.captureMinimumFrameInterval
             // Maximum IOSurface queue depth (8) prevents frame starvation during heavy GD shader spikes
             streamConfig.queueDepth = 8
-            // Explicit color space + hardware NV12 ensures 100% accurate colors with zero CPU conversion
-            streamConfig.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+            // Capture 32-bit BGRA in exact target color space; VideoToolbox Media Engine converts to YUV in hardware
+            streamConfig.pixelFormat = kCVPixelFormatType_32BGRA
             streamConfig.colorSpaceName = settings.colorProfile.scColorSpaceName
-            streamConfig.colorMatrix = kCVImageBufferYCbCrMatrix_ITU_R_709_2
             streamConfig.capturesAudio = true
             streamConfig.excludesCurrentProcessAudio = true
             streamConfig.sampleRate = 48_000
