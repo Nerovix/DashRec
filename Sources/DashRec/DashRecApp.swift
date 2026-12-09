@@ -288,7 +288,7 @@ struct MainRecorderView: View {
         case .idle: return "开始录制"
         case .starting: return "正在启动…"
         case .recording: return "停止录制"
-        case .stopping: return "正在保存…"
+        case .finalizing: return "正在无损合并音视频…"
         }
     }
 

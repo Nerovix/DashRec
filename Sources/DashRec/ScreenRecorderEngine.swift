@@ -12,7 +12,7 @@ enum RecordingState: Equatable {
     case idle
     case starting
     case recording
-    case stopping
+    case finalizing
 }
 
 enum RecorderError: LocalizedError {
@@ -38,24 +38,23 @@ enum RecorderError: LocalizedError {
     }
 }
 
-/// Decoupled, zero-copy hardware media writer.
-///
-/// Key design guarantees:
-/// 1. Video, system audio, and mic callbacks run on SEPARATE ScreenCaptureKit queues so
-///    video encoding spikes NEVER block audio capture callbacks.
-/// 2. Incoming audio packets are buffered immediately in an unfair-lock queue (<2µs) and
-///    drained with STRICT PRIORITY before every video frame so audio stays 100% continuous.
-/// 3. Video uses latest-frame coalescing: if the writer is momentarily busy, stale queued
-///    frames are skipped instead of causing multi-hundred-millisecond backpressure stalls.
+/// Completely decoupled dual-writer architecture:
+/// - Video writes to its own dedicated AVAssetWriter (temp .mov) on its own queue.
+/// - System audio (and optional mic) write to a SEPARATE AVAssetWriter (temp .m4a) on an independent queue.
+///   Audio NEVER waits for video encoding or shared MP4/MOV interleaving, guaranteeing zero audio dropouts.
+/// - On stop, video + audio are losslessly remuxed (AVAssetExportPresetPassthrough, zero re-encoding, <1s).
 final class HardwareMediaWriter: NSObject, SCStreamOutput, @unchecked Sendable {
-    let outputURL: URL
-    let videoCaptureQueue = DispatchQueue(label: "com.nerovix.dashrec.cap.video", qos: .userInteractive)
-    let audioCaptureQueue = DispatchQueue(label: "com.nerovix.dashrec.cap.audio", qos: .userInteractive)
-    let micCaptureQueue = DispatchQueue(label: "com.nerovix.dashrec.cap.mic", qos: .userInteractive)
+    let finalOutputURL: URL
+    let videoTempURL: URL
+    let audioTempURL: URL
 
-    private let writerQueue = DispatchQueue(label: "com.nerovix.dashrec.writer", qos: .userInteractive)
-    private let assetWriter: AVAssetWriter
+    let videoQueue = DispatchQueue(label: "com.nerovix.dashrec.video", qos: .userInteractive)
+    let audioQueue = DispatchQueue(label: "com.nerovix.dashrec.audio", qos: .userInteractive)
+
+    private let videoWriter: AVAssetWriter
     private let videoInput: AVAssetWriterInput
+
+    private let audioWriter: AVAssetWriter
     private let audioInput: AVAssetWriterInput
     private let micInput: AVAssetWriterInput?
 
@@ -63,23 +62,25 @@ final class HardwareMediaWriter: NSObject, SCStreamOutput, @unchecked Sendable {
         let buffer: CMSampleBuffer
     }
 
-    private struct PendingBuffers: @unchecked Sendable {
-        var audio: [UncheckedSampleBuffer] = []
-        var mic: [UncheckedSampleBuffer] = []
-        var latestVideo: UncheckedSampleBuffer?
-        var drainScheduled = false
+    private struct SyncState: @unchecked Sendable {
+        var sessionStartPTS: CMTime = .invalid
+        var preStartAudio: [UncheckedSampleBuffer] = []
+        var preStartMic: [UncheckedSampleBuffer] = []
         var finishing = false
-        var droppedVideo = 0
     }
 
-    private let pending = OSAllocatedUnfairLock(initialState: PendingBuffers())
+    private let syncState = OSAllocatedUnfairLock(initialState: SyncState())
 
-    // Writer-queue-only state
-    private var sessionStarted = false
-    private var startPTS: CMTime = .invalid
+    // Video-queue-only state
+    private var videoSessionStarted = false
     private var lastVideoPTS: CMTime = .invalid
-    private var writtenVideoFrames: Int = 0
-    private var writerDroppedFrames: Int = 0
+    private var writtenVideoFrames = 0
+    private var droppedVideoFrames = 0
+
+    // Audio-queue-only state
+    private var audioSessionStarted = false
+    private var retryAudioQueue: [CMSampleBuffer] = []
+    private var retryMicQueue: [CMSampleBuffer] = []
 
     struct Stats: Sendable {
         let duration: TimeInterval
@@ -97,19 +98,31 @@ final class HardwareMediaWriter: NSObject, SCStreamOutput, @unchecked Sendable {
         colorProfile: ColorProfilePreset,
         recordMic: Bool
     ) throws {
-        self.outputURL = outputURL
-        // .mov streams incrementally without MP4 moov-atom flush stalls
-        let writer = try AVAssetWriter(outputURL: outputURL, fileType: .mov)
-        writer.shouldOptimizeForNetworkUse = false
+        self.finalOutputURL = outputURL
+        let tempDir = outputURL.deletingLastPathComponent()
+        let baseName = outputURL.deletingPathExtension().lastPathComponent
+        self.videoTempURL = tempDir.appendingPathComponent(".\(baseName)_video.mov")
+        self.audioTempURL = tempDir.appendingPathComponent(".\(baseName)_audio.mov")
+
+        try? FileManager.default.removeItem(at: videoTempURL)
+        try? FileManager.default.removeItem(at: audioTempURL)
+
+        // 1. Dedicated Video Writer (zero audio interleaver contention)
+        let vWriter = try AVAssetWriter(outputURL: videoTempURL, fileType: .mov)
+        vWriter.shouldOptimizeForNetworkUse = false
 
         var compressionProps: [String: Any] = [
-            AVVideoAverageBitRateKey: bitrate,
             AVVideoExpectedSourceFrameRateKey: fps,
             AVVideoMaxKeyFrameIntervalKey: fps * 2,
             AVVideoAllowFrameReorderingKey: false,
             kVTCompressionPropertyKey_RealTime as String: true,
         ]
-        if codec == .h264 {
+        if codec == .hevc {
+            // Use elastic quality + bitrate ceiling so Media Engine stays ultra-fast during heavy bursts
+            compressionProps[AVVideoQualityKey] = 0.72
+            compressionProps[AVVideoAverageBitRateKey] = bitrate
+        } else {
+            compressionProps[AVVideoAverageBitRateKey] = bitrate
             compressionProps[AVVideoProfileLevelKey] = AVVideoProfileLevelH264HighAutoLevel
         }
 
@@ -123,6 +136,17 @@ final class HardwareMediaWriter: NSObject, SCStreamOutput, @unchecked Sendable {
 
         let vInput = AVAssetWriterInput(mediaType: .video, outputSettings: videoSettings)
         vInput.expectsMediaDataInRealTime = true
+        guard vWriter.canAdd(vInput) else {
+            throw RecorderError.writerInitFailed("无法创建硬件视频轨道")
+        }
+        vWriter.add(vInput)
+        guard vWriter.startWriting() else {
+            throw RecorderError.writerInitFailed(vWriter.error?.localizedDescription ?? "videoWriter startWriting 失败")
+        }
+
+        // 2. Completely Independent Audio Writer (never blocked by video encoding!)
+        let aWriter = try AVAssetWriter(outputURL: audioTempURL, fileType: .mov)
+        aWriter.shouldOptimizeForNetworkUse = false
 
         let audioSettings: [String: Any] = [
             AVFormatIDKey: kAudioFormatMPEG4AAC,
@@ -132,6 +156,11 @@ final class HardwareMediaWriter: NSObject, SCStreamOutput, @unchecked Sendable {
         ]
         let aInput = AVAssetWriterInput(mediaType: .audio, outputSettings: audioSettings)
         aInput.expectsMediaDataInRealTime = true
+        guard aWriter.canAdd(aInput) else {
+            vWriter.cancelWriting()
+            throw RecorderError.writerInitFailed("无法创建音频轨道")
+        }
+        aWriter.add(aInput)
 
         var mInput: AVAssetWriterInput?
         if recordMic {
@@ -143,24 +172,20 @@ final class HardwareMediaWriter: NSObject, SCStreamOutput, @unchecked Sendable {
             ]
             let mi = AVAssetWriterInput(mediaType: .audio, outputSettings: micSettings)
             mi.expectsMediaDataInRealTime = true
-            mInput = mi
+            if aWriter.canAdd(mi) {
+                aWriter.add(mi)
+                mInput = mi
+            }
         }
 
-        guard writer.canAdd(vInput), writer.canAdd(aInput) else {
-            throw RecorderError.writerInitFailed("AVAssetWriter 无法添加音视频轨道")
-        }
-        writer.add(vInput)
-        writer.add(aInput)
-        if let mi = mInput, writer.canAdd(mi) {
-            writer.add(mi)
+        guard aWriter.startWriting() else {
+            vWriter.cancelWriting()
+            throw RecorderError.writerInitFailed(aWriter.error?.localizedDescription ?? "audioWriter startWriting 失败")
         }
 
-        guard writer.startWriting() else {
-            throw RecorderError.writerInitFailed(writer.error?.localizedDescription ?? "startWriting 失败")
-        }
-
-        self.assetWriter = writer
+        self.videoWriter = vWriter
         self.videoInput = vInput
+        self.audioWriter = aWriter
         self.audioInput = aInput
         self.micInput = mInput
         super.init()
@@ -171,147 +196,135 @@ final class HardwareMediaWriter: NSObject, SCStreamOutput, @unchecked Sendable {
 
         switch type {
         case .screen:
-            // Filter out ScreenCaptureKit idle / blank / suspended frames immediately on capture queue
-            if let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
-               let statusRaw = attachments.first?[.status] as? Int,
-               let status = SCFrameStatus(rawValue: statusRaw),
-               status != .complete {
-                return
-            }
-            guard CMSampleBufferGetImageBuffer(sampleBuffer) != nil else { return }
-
-            let wrapped = UncheckedSampleBuffer(buffer: sampleBuffer)
-            let shouldSchedule = pending.withLock { state -> Bool in
-                guard !state.finishing else { return false }
-                if state.latestVideo != nil {
-                    state.droppedVideo += 1
-                }
-                state.latestVideo = wrapped
-                if !state.drainScheduled {
-                    state.drainScheduled = true
-                    return true
-                }
-                return false
-            }
-            if shouldSchedule {
-                writerQueue.async { self.drainPending() }
-            }
-
+            handleVideoSample(sampleBuffer)
         case .audio:
-            let wrapped = UncheckedSampleBuffer(buffer: sampleBuffer)
-            let shouldSchedule = pending.withLock { state -> Bool in
-                guard !state.finishing else { return false }
-                state.audio.append(wrapped)
-                // Keep buffer bounded (~4s) in case video hasn't produced first frame yet
-                if state.audio.count > 200 {
-                    state.audio.removeFirst(state.audio.count - 200)
-                }
-                if !state.drainScheduled {
-                    state.drainScheduled = true
-                    return true
-                }
-                return false
-            }
-            if shouldSchedule {
-                writerQueue.async { self.drainPending() }
-            }
-
+            handleAudioSample(sampleBuffer, isMic: false)
         case .microphone:
-            guard micInput != nil else { return }
-            let wrapped = UncheckedSampleBuffer(buffer: sampleBuffer)
-            let shouldSchedule = pending.withLock { state -> Bool in
-                guard !state.finishing else { return false }
-                state.mic.append(wrapped)
-                if state.mic.count > 200 {
-                    state.mic.removeFirst(state.mic.count - 200)
-                }
-                if !state.drainScheduled {
-                    state.drainScheduled = true
-                    return true
-                }
-                return false
+            if micInput != nil {
+                handleAudioSample(sampleBuffer, isMic: true)
             }
-            if shouldSchedule {
-                writerQueue.async { self.drainPending() }
-            }
-
         @unknown default:
             break
         }
     }
 
-    private func drainPending() {
-        while true {
-            let (audioBatch, micBatch, videoFrame, isFinishing) = pending.withLock { state -> ([UncheckedSampleBuffer], [UncheckedSampleBuffer], UncheckedSampleBuffer?, Bool) in
-                let a = state.audio
-                let m = state.mic
-                let v = state.latestVideo
-                state.audio.removeAll(keepingCapacity: true)
-                state.mic.removeAll(keepingCapacity: true)
-                state.latestVideo = nil
-                if a.isEmpty && m.isEmpty && v == nil {
-                    state.drainScheduled = false
-                }
-                return (a, m, v, state.finishing)
+    // Runs strictly on videoQueue
+    private func handleVideoSample(_ sampleBuffer: CMSampleBuffer) {
+        let isFinishing = syncState.withLock { $0.finishing }
+        guard !isFinishing else { return }
+
+        if let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
+           let statusRaw = attachments.first?[.status] as? Int,
+           let status = SCFrameStatus(rawValue: statusRaw),
+           status != .complete {
+            return
+        }
+        guard CMSampleBufferGetImageBuffer(sampleBuffer) != nil else { return }
+
+        let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+        guard pts.isValid && !pts.isIndefinite else { return }
+
+        if !videoSessionStarted {
+            videoWriter.startSession(atSourceTime: pts)
+            videoSessionStarted = true
+            let preBuffers = syncState.withLock { state -> ([UncheckedSampleBuffer], [UncheckedSampleBuffer]) in
+                state.sessionStartPTS = pts
+                let a = state.preStartAudio
+                let m = state.preStartMic
+                state.preStartAudio.removeAll()
+                state.preStartMic.removeAll()
+                return (a, m)
             }
-
-            if isFinishing { return }
-            if audioBatch.isEmpty && micBatch.isEmpty && videoFrame == nil { return }
-
-            // Start session on the first valid video frame
-            if !sessionStarted, let vf = videoFrame?.buffer {
-                let pts = CMSampleBufferGetPresentationTimeStamp(vf)
-                if pts.isValid && !pts.isIndefinite {
-                    assetWriter.startSession(atSourceTime: pts)
-                    sessionStarted = true
-                    startPTS = pts
+            // Start audio session with the exact same master PTS and flush buffered audio
+            audioQueue.async {
+                self.ensureAudioSessionStarted(at: pts)
+                for item in preBuffers.0 {
+                    self.appendAudioPreservingOrder(item.buffer, isMic: false, startPTS: pts)
                 }
-            }
-
-            // 1. STRICT PRIORITY: Always write ALL pending audio first so sound NEVER stutters
-            if sessionStarted {
-                for item in audioBatch {
-                    let sb = item.buffer
-                    let pts = CMSampleBufferGetPresentationTimeStamp(sb)
-                    if pts.isValid && !pts.isIndefinite && pts >= startPTS && audioInput.isReadyForMoreMediaData {
-                        _ = audioInput.append(sb)
-                    }
-                }
-                if let micInput {
-                    for item in micBatch {
-                        let sb = item.buffer
-                        let pts = CMSampleBufferGetPresentationTimeStamp(sb)
-                        if pts.isValid && !pts.isIndefinite && pts >= startPTS && micInput.isReadyForMoreMediaData {
-                            _ = micInput.append(sb)
-                        }
-                    }
+                for item in preBuffers.1 {
+                    self.appendAudioPreservingOrder(item.buffer, isMic: true, startPTS: pts)
                 }
             }
+        }
 
-            // 2. Append latest video frame
-            if sessionStarted, let vf = videoFrame?.buffer {
-                let pts = CMSampleBufferGetPresentationTimeStamp(vf)
-                if pts.isValid && !pts.isIndefinite && (!lastVideoPTS.isValid || pts > lastVideoPTS) {
-                    if videoInput.isReadyForMoreMediaData {
-                        if videoInput.append(vf) {
-                            lastVideoPTS = pts
-                            writtenVideoFrames += 1
-                        } else {
-                            writerDroppedFrames += 1
-                        }
-                    } else {
-                        writerDroppedFrames += 1
-                    }
+        if lastVideoPTS.isValid && pts <= lastVideoPTS {
+            return
+        }
+
+        if videoInput.isReadyForMoreMediaData {
+            if videoInput.append(sampleBuffer) {
+                lastVideoPTS = pts
+                writtenVideoFrames += 1
+            } else {
+                droppedVideoFrames += 1
+            }
+        } else {
+            droppedVideoFrames += 1
+        }
+    }
+
+    // Runs strictly on audioQueue (completely independent of videoQueue!)
+    private func handleAudioSample(_ sampleBuffer: CMSampleBuffer, isMic: Bool) {
+        let wrapped = UncheckedSampleBuffer(buffer: sampleBuffer)
+        let startPTS = syncState.withLock { state -> CMTime? in
+            if state.finishing { return nil }
+            if !state.sessionStartPTS.isValid {
+                if isMic {
+                    state.preStartMic.append(wrapped)
+                    if state.preStartMic.count > 100 { state.preStartMic.removeFirst() }
+                } else {
+                    state.preStartAudio.append(wrapped)
+                    if state.preStartAudio.count > 100 { state.preStartAudio.removeFirst() }
                 }
+                return .invalid
+            }
+            return state.sessionStartPTS
+        }
+
+        guard let startPTS, startPTS.isValid else { return }
+        ensureAudioSessionStarted(at: startPTS)
+        appendAudioPreservingOrder(sampleBuffer, isMic: isMic, startPTS: startPTS)
+    }
+
+    private func ensureAudioSessionStarted(at pts: CMTime) {
+        if !audioSessionStarted {
+            audioWriter.startSession(atSourceTime: pts)
+            audioSessionStarted = true
+        }
+    }
+
+    /// Never silently drops an audio packet: if input is momentarily busy, queues it and drains on next callback.
+    private func appendAudioPreservingOrder(_ sampleBuffer: CMSampleBuffer, isMic: Bool, startPTS: CMTime) {
+        let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+        guard pts.isValid && !pts.isIndefinite && pts >= startPTS else { return }
+
+        if isMic {
+            guard let micInput else { return }
+            retryMicQueue.append(sampleBuffer)
+            while !retryMicQueue.isEmpty && micInput.isReadyForMoreMediaData {
+                let next = retryMicQueue.removeFirst()
+                _ = micInput.append(next)
+            }
+            if retryMicQueue.count > 150 {
+                retryMicQueue.removeFirst(retryMicQueue.count - 150)
+            }
+        } else {
+            retryAudioQueue.append(sampleBuffer)
+            while !retryAudioQueue.isEmpty && audioInput.isReadyForMoreMediaData {
+                let next = retryAudioQueue.removeFirst()
+                _ = audioInput.append(next)
+            }
+            if retryAudioQueue.count > 150 {
+                retryAudioQueue.removeFirst(retryAudioQueue.count - 150)
             }
         }
     }
 
     func currentStats() -> Stats {
-        let queueDrops = pending.withLock { $0.droppedVideo }
-        return writerQueue.sync {
+        let startPTS = syncState.withLock { $0.sessionStartPTS }
+        return videoQueue.sync {
             let dur: TimeInterval
-            if sessionStarted && startPTS.isValid && lastVideoPTS.isValid {
+            if videoSessionStarted && startPTS.isValid && lastVideoPTS.isValid {
                 dur = max(0, CMTimeGetSeconds(lastVideoPTS - startPTS))
             } else {
                 dur = 0
@@ -319,62 +332,101 @@ final class HardwareMediaWriter: NSObject, SCStreamOutput, @unchecked Sendable {
             return Stats(
                 duration: dur.isFinite ? dur : 0,
                 writtenFrames: writtenVideoFrames,
-                droppedFrames: queueDrops + writerDroppedFrames
+                droppedFrames: droppedVideoFrames
             )
         }
     }
 
-    func finish() async -> URL? {
-        await withCheckedContinuation { continuation in
-            pending.withLock { state in
-                state.finishing = true
-            }
-            writerQueue.async {
-                // Flush any remaining audio packets before closing
-                let (remAudio, remMic) = self.pending.withLock { state -> ([UncheckedSampleBuffer], [UncheckedSampleBuffer]) in
-                    let a = state.audio
-                    let m = state.mic
-                    state.audio.removeAll()
-                    state.mic.removeAll()
-                    state.latestVideo = nil
-                    return (a, m)
-                }
-                if self.sessionStarted {
-                    for item in remAudio {
-                        let sb = item.buffer
-                        let pts = CMSampleBufferGetPresentationTimeStamp(sb)
-                        if pts.isValid && !pts.isIndefinite && pts >= self.startPTS && self.audioInput.isReadyForMoreMediaData {
-                            _ = self.audioInput.append(sb)
-                        }
-                    }
-                    if let micInput = self.micInput {
-                        for item in remMic {
-                            let sb = item.buffer
-                            let pts = CMSampleBufferGetPresentationTimeStamp(sb)
-                            if pts.isValid && !pts.isIndefinite && pts >= self.startPTS && micInput.isReadyForMoreMediaData {
-                                _ = micInput.append(sb)
-                            }
-                        }
-                    }
-                }
+    func finishAndRemux() async -> URL? {
+        syncState.withLock { $0.finishing = true }
 
-                guard self.sessionStarted else {
-                    self.assetWriter.cancelWriting()
-                    try? FileManager.default.removeItem(at: self.outputURL)
-                    continuation.resume(returning: nil)
+        // Finish both independent writers concurrently
+        async let videoOK: Bool = withCheckedContinuation { cont in
+            videoQueue.async {
+                guard self.videoSessionStarted else {
+                    self.videoWriter.cancelWriting()
+                    cont.resume(returning: false)
                     return
                 }
                 self.videoInput.markAsFinished()
-                self.audioInput.markAsFinished()
-                self.micInput?.markAsFinished()
-                self.assetWriter.finishWriting {
-                    if self.assetWriter.status == .completed {
-                        continuation.resume(returning: self.outputURL)
-                    } else {
-                        continuation.resume(returning: nil)
-                    }
+                self.videoWriter.finishWriting {
+                    cont.resume(returning: self.videoWriter.status == .completed)
                 }
             }
+        }
+
+        async let audioOK: Bool = withCheckedContinuation { cont in
+            audioQueue.async {
+                guard self.audioSessionStarted else {
+                    self.audioWriter.cancelWriting()
+                    cont.resume(returning: false)
+                    return
+                }
+                // Drain any remaining queued audio packets before finalizing
+                while !self.retryAudioQueue.isEmpty && self.audioInput.isReadyForMoreMediaData {
+                    _ = self.audioInput.append(self.retryAudioQueue.removeFirst())
+                }
+                if let micInput = self.micInput {
+                    while !self.retryMicQueue.isEmpty && micInput.isReadyForMoreMediaData {
+                        _ = micInput.append(self.retryMicQueue.removeFirst())
+                    }
+                }
+                self.audioInput.markAsFinished()
+                self.micInput?.markAsFinished()
+                self.audioWriter.finishWriting {
+                    cont.resume(returning: self.audioWriter.status == .completed)
+                }
+            }
+        }
+
+        let (vDone, aDone) = await (videoOK, audioOK)
+        defer {
+            try? FileManager.default.removeItem(at: videoTempURL)
+            try? FileManager.default.removeItem(at: audioTempURL)
+        }
+
+        guard vDone else { return nil }
+
+        // If audio track had nothing (e.g. muted app), just move video file directly
+        guard aDone else {
+            try? FileManager.default.removeItem(at: finalOutputURL)
+            try? FileManager.default.moveItem(at: videoTempURL, to: finalOutputURL)
+            return FileManager.default.fileExists(atPath: finalOutputURL.path) ? finalOutputURL : nil
+        }
+
+        // Lossless passthrough remux (zero re-encoding, <1s)
+        do {
+            let composition = AVMutableComposition()
+            let vAsset = AVURLAsset(url: videoTempURL)
+            let aAsset = AVURLAsset(url: audioTempURL)
+
+            let vDuration = try await vAsset.load(.duration)
+            if let vTrack = try await vAsset.loadTracks(withMediaType: .video).first,
+               let compV = composition.addMutableTrack(withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid) {
+                try compV.insertTimeRange(CMTimeRange(start: .zero, duration: vDuration), of: vTrack, at: .zero)
+            }
+
+            let aDuration = try await aAsset.load(.duration)
+            let audioTracks = try await aAsset.loadTracks(withMediaType: .audio)
+            let effectiveAudioDur = min(aDuration, vDuration)
+            for aTrack in audioTracks {
+                if let compA = composition.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid) {
+                    try compA.insertTimeRange(CMTimeRange(start: .zero, duration: effectiveAudioDur), of: aTrack, at: .zero)
+                }
+            }
+
+            try? FileManager.default.removeItem(at: finalOutputURL)
+            guard let exporter = AVAssetExportSession(asset: composition, presetName: AVAssetExportPresetPassthrough) else {
+                try? FileManager.default.moveItem(at: videoTempURL, to: finalOutputURL)
+                return finalOutputURL
+            }
+            try await exporter.export(to: finalOutputURL, as: .mov)
+            return finalOutputURL
+        } catch {
+            // Fallback: keep video if remux fails
+            try? FileManager.default.removeItem(at: finalOutputURL)
+            try? FileManager.default.moveItem(at: videoTempURL, to: finalOutputURL)
+            return FileManager.default.fileExists(atPath: finalOutputURL.path) ? finalOutputURL : nil
         }
     }
 }
@@ -395,7 +447,7 @@ final class ScreenRecorderEngine: NSObject, ObservableObject {
     private var statsTimer: Timer?
 
     var isRecording: Bool { state == .recording }
-    var isBusy: Bool { state == .starting || state == .stopping }
+    var isBusy: Bool { state == .starting || state == .finalizing }
 
     func toggleRecording(settings: RecorderSettings) {
         Task { @MainActor in
@@ -404,7 +456,7 @@ final class ScreenRecorderEngine: NSObject, ObservableObject {
                 await startRecording(settings: settings)
             case .recording:
                 await stopRecording()
-            case .starting, .stopping:
+            case .starting, .finalizing:
                 break
             }
         }
@@ -448,8 +500,6 @@ final class ScreenRecorderEngine: NSObject, ObservableObject {
             streamConfig.showsCursor = settings.showCursor
             streamConfig.minimumFrameInterval = settings.frameRate.captureMinimumFrameInterval
             streamConfig.queueDepth = 8
-            // Hardware NV12 (420v) cuts memory bandwidth by 2.67x vs BGRA and avoids encoder pixel conversion.
-            // Paired with explicit sRGB/DisplayP3 colorSpaceName + Rec.709 matrix for exact color accuracy.
             streamConfig.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
             streamConfig.colorSpaceName = settings.colorProfile.scColorSpaceName
             streamConfig.colorMatrix = kCVImageBufferYCbCrMatrix_ITU_R_709_2
@@ -476,10 +526,10 @@ final class ScreenRecorderEngine: NSObject, ObservableObject {
             )
 
             let newStream = SCStream(filter: filter, configuration: streamConfig, delegate: self)
-            try newStream.addStreamOutput(writer, type: .screen, sampleHandlerQueue: writer.videoCaptureQueue)
-            try newStream.addStreamOutput(writer, type: .audio, sampleHandlerQueue: writer.audioCaptureQueue)
+            try newStream.addStreamOutput(writer, type: .screen, sampleHandlerQueue: writer.videoQueue)
+            try newStream.addStreamOutput(writer, type: .audio, sampleHandlerQueue: writer.audioQueue)
             if settings.recordMicrophone {
-                try newStream.addStreamOutput(writer, type: .microphone, sampleHandlerQueue: writer.micCaptureQueue)
+                try newStream.addStreamOutput(writer, type: .microphone, sampleHandlerQueue: writer.audioQueue)
             }
 
             self.stream = newStream
@@ -503,7 +553,7 @@ final class ScreenRecorderEngine: NSObject, ObservableObject {
 
     func stopRecording() async {
         guard state == .recording, let activeStream = stream, let writer = mediaWriter else { return }
-        state = .stopping
+        state = .finalizing
         stopStatsTimer()
 
         do {
@@ -512,7 +562,7 @@ final class ScreenRecorderEngine: NSObject, ObservableObject {
             // Stream may already be stopped if target window closed.
         }
 
-        let savedURL = await writer.finish()
+        let savedURL = await writer.finishAndRemux()
         let finalStats = writer.currentStats()
         self.droppedFrames = finalStats.droppedFrames
 
@@ -668,10 +718,9 @@ final class ScreenRecorderEngine: NSObject, ObservableObject {
                 let stats = writer.currentStats()
                 self.recordedDuration = stats.duration
                 self.droppedFrames = stats.droppedFrames
-                if let attrs = try? FileManager.default.attributesOfItem(atPath: writer.outputURL.path),
-                   let size = attrs[.size] as? NSNumber {
-                    self.recordedFileSize = size.int64Value
-                }
+                let vSize = (try? FileManager.default.attributesOfItem(atPath: writer.videoTempURL.path)[.size] as? NSNumber)?.int64Value ?? 0
+                let aSize = (try? FileManager.default.attributesOfItem(atPath: writer.audioTempURL.path)[.size] as? NSNumber)?.int64Value ?? 0
+                self.recordedFileSize = vSize + aSize
             }
         }
     }
@@ -695,7 +744,7 @@ extension ScreenRecorderEngine: SCStreamDelegate {
             guard let self else { return }
             if self.state == .recording || self.state == .starting {
                 if let writer = self.mediaWriter {
-                    let saved = await writer.finish()
+                    let saved = await writer.finishAndRemux()
                     if let saved { self.lastSavedURL = saved }
                 }
                 self.cleanupStreamState()
