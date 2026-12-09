@@ -3,18 +3,45 @@ import SwiftUI
 
 @main
 struct DashRecApp: App {
+    @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @StateObject private var controller = AppController()
 
     var body: some Scene {
-        MenuBarExtra {
-            MenuContentView(
+        Window("DashRec", id: "main") {
+            MainRecorderView(
                 engine: controller.engine,
                 settings: controller.settings
             )
-        } label: {
-            MenuBarLabelView(engine: controller.engine)
+            .onAppear {
+                NSApp.activate(ignoringOtherApps: true)
+            }
         }
-        .menuBarExtraStyle(.window)
+        .windowResizability(.contentSize)
+        .defaultPosition(.center)
+        .commands {
+            CommandGroup(replacing: .newItem) {}
+        }
+    }
+}
+
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        NSApp.setActivationPolicy(.regular)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        false
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if !flag {
+            for window in sender.windows {
+                window.makeKeyAndOrderFront(nil)
+            }
+        }
+        sender.activate(ignoringOtherApps: true)
+        return true
     }
 }
 
@@ -32,45 +59,33 @@ final class AppController: ObservableObject {
     }
 }
 
-struct MenuBarLabelView: View {
-    @ObservedObject var engine: ScreenRecorderEngine
-
-    var body: some View {
-        HStack(spacing: 4) {
-            if engine.isRecording {
-                Image(systemName: "record.circle.fill")
-                    .symbolRenderingMode(.palette)
-                    .foregroundStyle(.red, .primary)
-                Text(formatDuration(engine.recordedDuration))
-                    .monospacedDigit()
-            } else {
-                Image(systemName: "record.circle")
-            }
-        }
-    }
-}
-
-struct MenuContentView: View {
+struct MainRecorderView: View {
     @ObservedObject var engine: ScreenRecorderEngine
     @ObservedObject var settings: RecorderSettings
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            // Header & Status
-            HStack {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("DashRec")
-                        .font(.headline)
-                    if engine.isRecording {
-                        HStack(spacing: 6) {
-                            Circle()
-                                .fill(.red)
-                                .frame(width: 8, height: 8)
-                            Text("\(formatDuration(engine.recordedDuration)) · \(formatBytes(engine.recordedFileSize))")
-                                .font(.caption)
-                                .monospacedDigit()
-                                .foregroundStyle(.secondary)
+        VStack(alignment: .leading, spacing: 14) {
+            // Header & Live Status
+            HStack(alignment: .center) {
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 6) {
+                        Text("DashRec")
+                            .font(.title3.bold())
+                        if engine.isRecording {
+                            Text("REC")
+                                .font(.caption2.bold())
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(.red, in: Capsule())
                         }
+                    }
+
+                    if engine.isRecording {
+                        Text("\(formatDuration(engine.recordedDuration)) · \(formatBytes(engine.recordedFileSize))")
+                            .font(.subheadline)
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
                     } else {
                         Text("ScreenCaptureKit 零拷贝硬件录屏")
                             .font(.caption)
@@ -80,9 +95,9 @@ struct MenuContentView: View {
                 Spacer()
                 if engine.isRecording && !engine.activeResolutionText.isEmpty {
                     Text(engine.activeResolutionText)
-                        .font(.caption2)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 3)
+                        .font(.caption)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
                         .background(.quaternary, in: Capsule())
                 }
             }
@@ -98,11 +113,11 @@ struct MenuContentView: View {
                     Spacer()
                     Text("⌘⇧R")
                         .font(.caption)
-                        .opacity(0.8)
+                        .opacity(0.85)
                 }
                 .frame(maxWidth: .infinity)
-                .padding(.vertical, 6)
-                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .padding(.horizontal, 12)
             }
             .buttonStyle(.borderedProminent)
             .tint(engine.isRecording ? .red : .accentColor)
@@ -110,7 +125,7 @@ struct MenuContentView: View {
 
             // Error Banner (if any)
             if let error = engine.errorMessage {
-                VStack(alignment: .leading, spacing: 6) {
+                VStack(alignment: .leading, spacing: 8) {
                     Text(error)
                         .font(.caption)
                         .foregroundStyle(.red)
@@ -125,7 +140,7 @@ struct MenuContentView: View {
                         .font(.caption)
                     }
                 }
-                .padding(8)
+                .padding(10)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(Color.red.opacity(0.1), in: RoundedRectangle(cornerRadius: 8))
             }
@@ -133,13 +148,19 @@ struct MenuContentView: View {
             Divider()
 
             // Settings Section (locked while recording)
-            VStack(alignment: .leading, spacing: 8) {
-                Picker("录制范围", selection: $settings.captureMode) {
-                    ForEach(CaptureMode.allCases) { mode in
-                        Text(mode.shortName).tag(mode)
+            VStack(alignment: .leading, spacing: 10) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("录制模式")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Picker("", selection: $settings.captureMode) {
+                        ForEach(CaptureMode.allCases) { mode in
+                            Text(mode.shortName).tag(mode)
+                        }
                     }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
                 }
-                .pickerStyle(.segmented)
 
                 HStack {
                     Text("画质")
@@ -190,7 +211,7 @@ struct MenuContentView: View {
             Divider()
 
             // Save Location & Last Recording
-            VStack(alignment: .leading, spacing: 6) {
+            VStack(alignment: .leading, spacing: 8) {
                 HStack {
                     Image(systemName: "folder")
                         .foregroundStyle(.secondary)
@@ -223,24 +244,25 @@ struct MenuContentView: View {
                         try? FileManager.default.createDirectory(at: settings.saveDirectoryURL, withIntermediateDirectories: true)
                         NSWorkspace.shared.open(settings.saveDirectoryURL)
                     } label: {
-                        Label("打开目录", systemImage: "folder")
+                        Label("打开保存目录", systemImage: "folder")
                             .font(.caption)
                     }
                     .buttonStyle(.bordered)
 
                     Spacer()
-
-                    Button("退出") {
-                        NSApplication.shared.terminate(nil)
-                    }
-                    .font(.caption)
-                    .buttonStyle(.plain)
-                    .foregroundStyle(.secondary)
                 }
             }
         }
-        .padding(14)
-        .frame(width: 320)
+        .padding(18)
+        .frame(width: 360)
+        .onChange(of: engine.isRecording) { _, recording in
+            NSApp.dockTile.badgeLabel = recording ? "REC" : nil
+        }
+        .onChange(of: engine.recordedDuration) { _, duration in
+            if engine.isRecording {
+                NSApp.dockTile.badgeLabel = formatDuration(duration)
+            }
+        }
     }
 
     private var primaryButtonTitle: String {
